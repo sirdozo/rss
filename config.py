@@ -15,9 +15,9 @@ def _int(name: str, default: int) -> int:
         return default
 
 
-API_ID = _int("API_ID", 0)
-API_HASH = os.environ.get("API_HASH", "")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+API_ID = _int("API_ID", 21250503)
+API_HASH = os.environ.get("API_HASH", "dc32d5392a299f1495ad7864be1f595a")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8892760786:AAHFHRabh3awTQyDgVNjD5YzeBXr3tJAuE0")
 
 FEED_URL = os.environ.get("FEED_URL", "https://thezake.vercel.app/rss/tamilmv")
 CACHE_TTL = _int("CACHE_TTL", 120)
