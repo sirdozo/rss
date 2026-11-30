@@ -1,9 +1,11 @@
 from asyncio import Lock
-from html import escape
+from html import escape, unescape
 from json import dumps
+from re import DOTALL, IGNORECASE, findall
 from re import match as re_match
 from re import sub as re_sub
 from time import time
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 from xml.etree import ElementTree as ET
 
 from niquests import AsyncSession
@@ -25,13 +27,18 @@ from config import (
     CACHE_TTL,
     FEED_URL,
     MAX_DEPTH,
+    MAX_LINKS,
     MAX_PAGE,
+    POST_CACHE_TTL,
+    SCRAPE_POST,
+    USER_AGENT,
 )
 
 app = Client("tamilmv_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
 _cache = {"t": 0.0, "data": None}
 _lock = Lock()
+_post_cache = {}
 
 KNOWN_KEYS = {"title", "link", "guid", "pubDate", "description", "postUrl", "fileCount"}
 
@@ -140,6 +147,80 @@ async def get_feed(force: bool = False) -> dict:
         raise last_error
 
 
+def magnet_name(magnet: str) -> str:
+    dn = parse_qs(urlparse(magnet).query).get("dn")
+    return dn[0] if dn else "Magnet"
+
+
+def compact_magnet(magnet: str) -> str:
+    if len(magnet) <= 1200:
+        return magnet
+    q = parse_qs(urlparse(magnet).query)
+    xt = q.get("xt", [""])[0]
+    dn = q.get("dn", [""])[0]
+    return f"magnet:?xt={xt}" + (f"&dn={quote(dn)}" if dn else "")
+
+
+def parse_post_links(html: str, base_url: str) -> dict:
+    magnets, seen = [], set()
+    for m in findall(r'href=["\'](magnet:\?[^"\']+)["\']', html, IGNORECASE):
+        m = unescape(m).strip()
+        if m not in seen:
+            seen.add(m)
+            magnets.append(m)
+
+    torrents, seen_t = [], set()
+    pattern = r'<a[^>]+href=["\']([^"\']*attachment\.php[^"\']*)["\'][^>]*>(.*?)</a>'
+    for href, label in findall(pattern, html, IGNORECASE | DOTALL):
+        link = urljoin(base_url, unescape(href).strip())
+        name = unescape(re_sub(r"<[^>]+>", "", label)).strip()
+        if link not in seen_t:
+            seen_t.add(link)
+            torrents.append((link, name))
+
+    return {"magnets": magnets, "torrents": torrents}
+
+
+async def get_post_links(url: str) -> dict | None:
+    now = time()
+    hit = _post_cache.get(url)
+    if hit and now - hit[0] < POST_CACHE_TTL:
+        return hit[1]
+    try:
+        async with AsyncSession(timeout=30) as client:
+            response = await client.get(url, headers={"User-Agent": USER_AGENT})
+        response.raise_for_status()
+        result = parse_post_links(response.text, url)
+    except Exception:
+        return None
+    _post_cache[url] = (now, result)
+    return result
+
+
+def post_lines(links: dict) -> list[str]:
+    out = []
+    if links["magnets"]:
+        out.append("<b>🧲 Magnet Links:</b>")
+        for i, m in enumerate(links["magnets"][:MAX_LINKS], 1):
+            out.append(f"{i}. {esc(short(magnet_name(m), 90))}")
+            out.append(f"<code>{esc(compact_magnet(m))}</code>")
+    if links["torrents"]:
+        if out:
+            out.append("")
+        out.append("<b>📦 Torrent Files:</b>")
+        for i, (href, name) in enumerate(links["torrents"][:MAX_LINKS], 1):
+            out.append(f"{i}. {anchor(href, short(name or 'Torrent', 80))}")
+    if not out:
+        out.append("<i>No download links found on the post page.</i>")
+    return out
+
+
+def needs_scrape(item: dict) -> bool:
+    count = str(item.get("fileCount") or "0").strip()
+    has_extra = any(k not in KNOWN_KEYS and not is_empty(v) for k, v in item.items())
+    return count in ("0", "") and not has_extra
+
+
 def render(value, depth: int = 0) -> list[str]:
     pad = "  " * depth
     out = []
@@ -175,7 +256,7 @@ def render(value, depth: int = 0) -> list[str]:
     return out
 
 
-def item_lines(item: dict, idx: int, total: int) -> list[str]:
+def item_lines(item: dict, idx: int, total: int, extra: list[str] | None) -> list[str]:
     lines = [f"<b>{esc(item.get('title') or 'Untitled')}</b>", ""]
     lines.append(f"<b>🔢 Post:</b> {idx + 1}/{total}")
 
@@ -197,6 +278,9 @@ def item_lines(item: dict, idx: int, total: int) -> list[str]:
     body = render(extras)
     if body:
         lines.extend(["", *body])
+
+    if extra:
+        lines.extend(["", *extra])
     return lines
 
 
@@ -234,10 +318,12 @@ def index_view(data: dict) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
-def detail_view(data: dict, idx: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
+def detail_view(
+    data: dict, idx: int, page: int, extra: list[str] | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
     items = data["items"]
     item = items[idx]
-    pages = paginate(item_lines(item, idx, len(items)))
+    pages = paginate(item_lines(item, idx, len(items), extra))
     page = max(0, min(page, len(pages) - 1))
 
     rows = []
@@ -321,9 +407,24 @@ async def tamilmv_cb(_, query: CallbackQuery):
             return await query.answer(
                 "Post not found, refresh the list.", show_alert=True
             )
-        text, markup = detail_view(data, idx, page)
+
+        await query.answer()
+        item = data["items"][idx]
+        extra = None
+
+        if SCRAPE_POST and needs_scrape(item):
+            link = item.get("postUrl") or item.get("link")
+            if is_url(link):
+                links = await get_post_links(link.strip())
+                extra = (
+                    post_lines(links)
+                    if links is not None
+                    else ["<i>Could not load links from the post page.</i>"]
+                )
+
+        text, markup = detail_view(data, idx, page, extra)
         await safe_edit(query.message, text, markup)
-        return await query.answer()
+        return
 
     await query.answer()
 
