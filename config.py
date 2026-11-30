@@ -24,6 +24,14 @@ CACHE_TTL = _int("CACHE_TTL", 120)
 MAX_PAGE = _int("MAX_PAGE", 3600)
 MAX_DEPTH = _int("MAX_DEPTH", 3)
 BTN_PER_ROW = _int("BTN_PER_ROW", 5)
+MAX_LINKS = _int("MAX_LINKS", 30)
+POST_CACHE_TTL = _int("POST_CACHE_TTL", 600)
+SCRAPE_POST = os.environ.get("SCRAPE_POST", "1") == "1"
+USER_AGENT = os.environ.get(
+    "USER_AGENT",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+)
 
 if not (API_ID and API_HASH and BOT_TOKEN):
     raise SystemExit("API_ID, API_HASH and BOT_TOKEN must be set (env or .env file).")
